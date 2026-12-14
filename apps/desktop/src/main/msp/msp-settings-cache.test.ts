@@ -17,6 +17,7 @@ const SETTINGS: FakeSetting[] = [
 const sent: Array<{ cmd: number; payload: number[] }> = [];
 let buildInfo = 'May 31 202423:59:284e1e59e';
 let pgList = Uint8Array.from([1, 0, 0, 0, 2, 0]);
+let timeOutByName = false;
 
 function cstr(s: string): number[] {
   return [...Buffer.from(s), 0];
@@ -55,9 +56,10 @@ vi.mock('./msp-transport.js', () => {
       case MSP2.COMMON_PG_LIST: return pgList;
       case MSP2.COMMON_SETTING_INFO: {
         if (payload[0] === 0) return infoResponse(payload[1]! | (payload[2]! << 8));
+        if (timeOutByName) throw new Error(`MSP command ${cmd} timed out`);
         const name = Buffer.from(payload.subarray(0, payload.indexOf(0))).toString();
         const i = SETTINGS.findIndex((s) => s.name === name);
-        if (i < 0) throw new Error('MSP error');
+        if (i < 0) throw new Error(`MSP command ${cmd} rejected by the flight controller`);
         return infoResponse(i);
       }
       case MSP2.COMMON_SETTING: {
@@ -101,6 +103,7 @@ beforeEach(async () => {
   buildInfo = 'May 31 202423:59:284e1e59e';
   pgList = Uint8Array.from([1, 0, 0, 0, 2, 0]);
   SETTINGS[0]!.value = 1450;
+  timeOutByName = false;
   clearSettingsCache();
 });
 
@@ -213,14 +216,55 @@ describe('setting metadata kept per firmware build', () => {
   });
 });
 
+describe('settings a build does not have', () => {
+  it('asks for a missing name once per build, across reconnects', async () => {
+    connect();
+    expect(await getSetting('nav_mc_manual_climb_rate')).toBeNull();
+    expect(await getSetting('nav_mc_manual_climb_rate')).toBeNull();
+    expect(byName()).toBe(1);
+    await getSetting('nav_fw_cruise_thr');
+    await disconnect();
+
+    connect();
+    expect(await getSetting('nav_mc_manual_climb_rate')).toBeNull();
+    expect(byName()).toBe(0);
+  });
+
+  it('asks again after a firmware change', async () => {
+    connect();
+    await getSetting('nav_mc_manual_climb_rate');
+    await disconnect();
+
+    buildInfo = 'Mar 28 202509:51:11ae47bcb';
+    connect();
+    await getSetting('nav_mc_manual_climb_rate');
+    expect(byName()).toBe(1);
+  });
+
+  it('does not take a timeout as proof that a setting is missing', async () => {
+    connect();
+    timeOutByName = true;
+    expect(await getSetting('nav_fw_cruise_thr')).toBeNull();
+    timeOutByName = false;
+    expect(await getSetting('nav_fw_cruise_thr')).toMatchObject({ value: 1450 });
+    expect(byName()).toBe(2);
+  });
+});
+
 describe('parseCacheFile', () => {
   it('drops entries whose stored name does not match their key', () => {
     const text = JSON.stringify({ version: 1, settings: { a: { name: 'b', type: 'uint8_t', mode: 0, min: 0, max: 1, index: 3 } } });
-    expect(parseCacheFile(text).size).toBe(0);
+    expect(parseCacheFile(text).settings.size).toBe(0);
   });
 
   it('rejects other file versions and bad JSON', () => {
-    expect(parseCacheFile('{').size).toBe(0);
-    expect(parseCacheFile(JSON.stringify({ version: 2, settings: {} })).size).toBe(0);
+    expect(parseCacheFile('{').settings.size).toBe(0);
+    expect(parseCacheFile(JSON.stringify({ version: 2, settings: {} })).settings.size).toBe(0);
+  });
+
+  it('never lists a name as both known and missing', () => {
+    const info = { name: 'a', type: 'uint8_t', mode: 0, min: 0, max: 1, index: 3 };
+    const parsed = parseCacheFile(JSON.stringify({ version: 1, settings: { a: info }, missing: ['a', 'b', 7] }));
+    expect([...parsed.missing]).toEqual(['b']);
   });
 });

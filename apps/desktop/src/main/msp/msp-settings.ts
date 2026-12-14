@@ -8,7 +8,13 @@
 import { MSP2 } from '@ardudeck/msp-ts';
 import { ctx } from './msp-context.js';
 import { sendMspV2RequestWithPayload } from './msp-transport.js';
-import { endSettingsCacheSession, ensureSettingsCacheLoaded, scheduleSettingsCacheSave } from './msp-settings-cache.js';
+import {
+  endSettingsCacheSession,
+  ensureSettingsCacheLoaded,
+  isSettingKnownMissing,
+  markSettingMissing,
+  scheduleSettingsCacheSave,
+} from './msp-settings-cache.js';
 
 /**
  * Setting metadata returned from MSP2_COMMON_SETTING_INFO
@@ -154,6 +160,7 @@ async function lookupSetting(name: string): Promise<{ info: SettingInfo; value?:
   await ensureSettingsCacheLoaded();
   const cached = ctx.settingsCache.get(name);
   if (cached) return { info: cached };
+  if (isSettingKnownMissing(name)) return null;
 
   if (!ctx.currentTransport?.isOpen) return null;
   try {
@@ -166,6 +173,12 @@ async function lookupSetting(name: string): Promise<{ info: SettingInfo; value?:
     scheduleSettingsCacheSave();
     return { info, value: parsed.value };
   } catch (error) {
+    if (error instanceof Error && error.message.includes('rejected by the flight controller')) {
+      // Not on this firmware (settings are renamed between releases): don't search for it again.
+      markSettingMissing(name);
+      console.warn(`[MSP] ${name} is not a setting on this firmware`);
+      return null;
+    }
     console.error(`[MSP] getSettingInfo(${name}) failed:`, error);
     return null;
   }

@@ -45,6 +45,8 @@ interface Session {
   ready: Promise<string | null>;
   key: string | null;
   saveTimer: ReturnType<typeof setTimeout> | null;
+  /** Names this build rejected: asking again would cost a full name search for nothing. */
+  missing: Set<string>;
 }
 
 let session: Session | null = null;
@@ -85,29 +87,34 @@ function isSettingInfo(name: string, v: unknown): v is SettingInfo {
 }
 
 /** Parses a cache file; anything malformed is dropped rather than trusted. */
-export function parseCacheFile(text: string): Map<string, SettingInfo> {
-  const out = new Map<string, SettingInfo>();
+export function parseCacheFile(text: string): { settings: Map<string, SettingInfo>; missing: Set<string> } {
+  const out = { settings: new Map<string, SettingInfo>(), missing: new Set<string>() };
   let data: unknown;
   try {
     data = JSON.parse(text);
   } catch {
     return out;
   }
-  const file = data as { version?: unknown; settings?: Record<string, unknown> };
+  const file = data as { version?: unknown; settings?: Record<string, unknown>; missing?: unknown };
   if (file?.version !== FILE_VERSION || !file.settings || typeof file.settings !== 'object') return out;
   for (const [name, info] of Object.entries(file.settings)) {
-    if (isSettingInfo(name, info)) out.set(name, info);
+    if (isSettingInfo(name, info)) out.settings.set(name, info);
+  }
+  if (Array.isArray(file.missing)) {
+    for (const name of file.missing) if (typeof name === 'string' && !out.settings.has(name)) out.missing.add(name);
   }
   return out;
 }
 
-async function load(key: string, isCurrent: () => boolean): Promise<void> {
+async function load(key: string, s: Session, isCurrent: () => boolean): Promise<void> {
   try {
     const text = await readFile(join(await cacheDir(), `${key}.json`), 'utf8');
     if (!isCurrent()) return;
-    for (const [name, info] of parseCacheFile(text)) {
+    const file = parseCacheFile(text);
+    for (const [name, info] of file.settings) {
       if (!ctx.settingsCache.has(name)) ctx.settingsCache.set(name, info);
     }
+    for (const name of file.missing) s.missing.add(name);
   } catch {
     // First connection to this build.
   }
@@ -126,13 +133,13 @@ export function ensureSettingsCacheLoaded(): Promise<string | null> {
   // Started before detection finished: fingerprint again now that the board is known.
   if (session && !session.inav && ctx.isInavFirmware) endSettingsCacheSession();
   if (session) return session.ready;
-  const s: Session = { transport: ctx.currentTransport, inav: ctx.isInavFirmware, ready: Promise.resolve(null), key: null, saveTimer: null };
+  const s: Session = { transport: ctx.currentTransport, inav: ctx.isInavFirmware, ready: Promise.resolve(null), key: null, saveTimer: null, missing: new Set() };
   session = s;
   const isCurrent = (): boolean => session === s;
   s.ready = (async () => {
     const key = await fetchSettingsFingerprint();
     if (key && isCurrent()) {
-      await load(key, isCurrent);
+      await load(key, s, isCurrent);
       if (isCurrent()) s.key = key;
     }
     return s.key;
@@ -160,9 +167,21 @@ async function prune(dir: string): Promise<void> {
   await Promise.all(dated.slice(MAX_FILES).map(({ f }) => unlink(join(dir, f)).catch(() => {})));
 }
 
-function snapshot(): string | null {
-  if (ctx.settingsCache.size === 0) return null;
-  return JSON.stringify({ version: FILE_VERSION, settings: Object.fromEntries(ctx.settingsCache) });
+function snapshot(s: Session): string | null {
+  if (ctx.settingsCache.size === 0 && s.missing.size === 0) return null;
+  return JSON.stringify({ version: FILE_VERSION, settings: Object.fromEntries(ctx.settingsCache), missing: [...s.missing] });
+}
+
+/** True when this build already said it has no setting by this name. */
+export function isSettingKnownMissing(name: string): boolean {
+  return !!session?.missing.has(name);
+}
+
+/** Remember that the FC rejected this name (not a timeout, which proves nothing). */
+export function markSettingMissing(name: string): void {
+  if (!session) return;
+  session.missing.add(name);
+  scheduleSettingsCacheSave();
 }
 
 /** Call after a lookup added to the in-memory cache; writes are batched. */
@@ -171,7 +190,7 @@ export function scheduleSettingsCacheSave(): void {
   if (!s?.key || s.saveTimer) return;
   s.saveTimer = setTimeout(() => {
     s.saveTimer = null;
-    const text = session === s && s.key ? snapshot() : null;
+    const text = session === s && s.key ? snapshot(s) : null;
     if (text) void write(s.key!, text);
   }, SAVE_DELAY_MS);
 }
@@ -183,7 +202,7 @@ export function endSettingsCacheSession(): void {
   if (s?.saveTimer) {
     clearTimeout(s.saveTimer);
     s.saveTimer = null;
-    const text = s.key ? snapshot() : null;
+    const text = s.key ? snapshot(s) : null;
     if (text) void write(s.key!, text);
   }
 }
