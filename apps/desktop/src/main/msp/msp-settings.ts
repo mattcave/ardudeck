@@ -8,6 +8,7 @@
 import { MSP2 } from '@ardudeck/msp-ts';
 import { ctx } from './msp-context.js';
 import { sendMspV2RequestWithPayload } from './msp-transport.js';
+import { endSettingsCacheSession, ensureSettingsCacheLoaded, scheduleSettingsCacheSave } from './msp-settings-cache.js';
 
 /**
  * Setting metadata returned from MSP2_COMMON_SETTING_INFO
@@ -23,9 +24,10 @@ export interface SettingInfo {
 }
 
 /**
- * Clear the settings cache (call on disconnect)
+ * Clear the settings cache (call on disconnect). What was learned is written to disk first.
  */
 export function clearSettingsCache(): void {
+  endSettingsCacheSession();
   ctx.settingsCache.clear();
 }
 
@@ -52,91 +54,117 @@ export function encodeSettingIndex(index: number): Uint8Array {
   return data;
 }
 
+const SETTING_TYPES: Record<number, SettingInfo['type']> = {
+  0: 'uint8_t',
+  1: 'int8_t',
+  2: 'uint16_t',
+  3: 'int16_t',
+  4: 'uint32_t',
+  5: 'float',
+  6: 'string',
+};
+const MODE_LOOKUP = 1 << 6; // 64
+
 /**
- * Get setting metadata (type, min, max, enum values)
- * Uses MSP2_COMMON_SETTING_INFO (0x1007)
+ * Decode a setting's raw value as the FC stores it. Enum settings come back as their table
+ * name (e.g. "ON"), which is what callers have always received.
  */
-export async function getSettingInfo(name: string): Promise<SettingInfo | null> {
-  // Check cache first
+export function decodeSettingValue(info: SettingInfo, bytes: Uint8Array): string | number | null {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  const size = info.type === 'uint8_t' || info.type === 'int8_t' ? 1
+    : info.type === 'uint16_t' || info.type === 'int16_t' ? 2
+      : info.type === 'string' ? 0 : 4;
+  if (bytes.length < size) return null;
+
+  let value: string | number;
+  switch (info.type) {
+    case 'uint8_t': value = view.getUint8(0); break;
+    case 'int8_t': value = view.getInt8(0); break;
+    case 'uint16_t': value = view.getUint16(0, true); break;
+    case 'int16_t': value = view.getInt16(0, true); break;
+    case 'uint32_t': value = view.getUint32(0, true); break;
+    case 'float': value = view.getFloat32(0, true); break;
+    case 'string': {
+      let str = '';
+      for (let i = 0; i < bytes.length && bytes[i] !== 0; i++) str += String.fromCharCode(bytes[i]!);
+      value = str;
+      break;
+    }
+    default:
+      return null;
+  }
+
+  if (info.table && typeof value === 'number') {
+    const tableValue = info.table[value - info.min];
+    if (tableValue) return tableValue;
+  }
+  return value;
+}
+
+/**
+ * Parse an MSP2_COMMON_SETTING_INFO response: name, PG, type, section, mode, min, max, index,
+ * profile bytes, the enum table, then the current value. Returns null for an unknown type.
+ */
+export function parseSettingInfoResponse(response: Uint8Array): { info: SettingInfo; value: string | number | null } | null {
+  const view = new DataView(response.buffer, response.byteOffset, response.length);
+  let offset = 0;
+
+  let name = '';
+  while (offset < response.length && response[offset] !== 0) name += String.fromCharCode(response[offset++]!);
+  offset++; // null terminator
+
+  offset += 2; // PG id
+  const type = SETTING_TYPES[response[offset++]!];
+  if (!type) {
+    console.warn(`[MSP] Unknown setting type ${response[offset - 1]} for ${name}`);
+    return null;
+  }
+  offset++; // section
+  const mode = response[offset++]!;
+  const min = view.getInt32(offset, true);
+  offset += 4;
+  const max = view.getUint32(offset, true);
+  offset += 4;
+  const index = view.getUint16(offset, true);
+  offset += 2;
+  offset += 2; // active profile and profile count
+
+  let table: string[] | undefined;
+  if (mode === MODE_LOOKUP) {
+    table = [];
+    for (let i = min; i <= max; i++) {
+      let str = '';
+      while (offset < response.length && response[offset] !== 0) str += String.fromCharCode(response[offset++]!);
+      offset++;
+      table.push(str);
+    }
+  }
+
+  const info: SettingInfo = { name, type, mode, min, max, index, table };
+  // Every INAV with MSP2 settings appends the value; tolerate a response without one.
+  const value = offset < response.length ? decodeSettingValue(info, response.subarray(offset)) : null;
+  return { info, value };
+}
+
+/**
+ * Metadata for a setting, from memory, then the on-disk cache for this firmware build, then the
+ * FC by name. A lookup by name also carries the value, returned so the caller need not ask again.
+ */
+async function lookupSetting(name: string): Promise<{ info: SettingInfo; value?: string | number | null } | null> {
+  await ensureSettingsCacheLoaded();
   const cached = ctx.settingsCache.get(name);
-  if (cached) return cached;
+  if (cached) return { info: cached };
 
   if (!ctx.currentTransport?.isOpen) return null;
-
-  const SETTING_TYPES: Record<number, SettingInfo['type']> = {
-    0: 'uint8_t',
-    1: 'int8_t',
-    2: 'uint16_t',
-    3: 'int16_t',
-    4: 'uint32_t',
-    5: 'float',
-    6: 'string',
-  };
-  const MODE_LOOKUP = 1 << 6; // 64
-
   try {
-    const payload = encodeSettingName(name);
-    const response = await sendMspV2RequestWithPayload(MSP2.COMMON_SETTING_INFO, payload, 2000);
-
-    // Parse response
-    let offset = 0;
-
-    // Read name (null-terminated string) - discard
-    while (offset < response.length && response[offset] !== 0) offset++;
-    offset++; // Skip null terminator
-
-    // PG ID (uint16) - discard
-    offset += 2;
-
-    // Type (uint8)
-    const typeNum = response[offset++]!;
-    const type = SETTING_TYPES[typeNum];
-    if (!type) {
-      console.warn(`[MSP] Unknown setting type ${typeNum} for ${name}`);
-      return null;
-    }
-
-    // Section (uint8) - discard
-    offset++;
-
-    // Mode (uint8)
-    const mode = response[offset++]!;
-
-    // Min (int32)
-    const minView = new DataView(response.buffer, response.byteOffset + offset, 4);
-    const min = minView.getInt32(0, true);
-    offset += 4;
-
-    // Max (uint32)
-    const maxView = new DataView(response.buffer, response.byteOffset + offset, 4);
-    const max = maxView.getUint32(0, true);
-    offset += 4;
-
-    // Index (uint16)
-    const indexView = new DataView(response.buffer, response.byteOffset + offset, 2);
-    const index = indexView.getUint16(0, true);
-    offset += 2;
-
-    // Profile info (2 bytes) - discard
-    offset += 2;
-
-    // Lookup table for enum settings
-    let table: string[] | undefined;
-    if (mode === MODE_LOOKUP) {
-      table = [];
-      for (let i = min; i <= max; i++) {
-        let str = '';
-        while (offset < response.length && response[offset] !== 0) {
-          str += String.fromCharCode(response[offset++]!);
-        }
-        offset++; // Skip null terminator
-        table.push(str);
-      }
-    }
-
-    const info: SettingInfo = { name, type, mode, min, max, index, table };
+    const response = await sendMspV2RequestWithPayload(MSP2.COMMON_SETTING_INFO, encodeSettingName(name), 2000);
+    const parsed = parseSettingInfoResponse(response);
+    if (!parsed) return null;
+    // The FC answers with its own spelling; cache under the name asked for, as before.
+    const info = { ...parsed.info, name };
     ctx.settingsCache.set(name, info);
-    return info;
+    scheduleSettingsCacheSave();
+    return { info, value: parsed.value };
   } catch (error) {
     console.error(`[MSP] getSettingInfo(${name}) failed:`, error);
     return null;
@@ -144,66 +172,32 @@ export async function getSettingInfo(name: string): Promise<SettingInfo | null> 
 }
 
 /**
+ * Get setting metadata (type, min, max, enum values)
+ * Uses MSP2_COMMON_SETTING_INFO (0x1007)
+ */
+export async function getSettingInfo(name: string): Promise<SettingInfo | null> {
+  return (await lookupSetting(name))?.info ?? null;
+}
+
+/**
  * Get a CLI setting value by name
- * Uses MSP2_COMMON_SETTING (0x1003)
+ * Uses MSP2_COMMON_SETTING (0x1003) by index, or the value that came with a first lookup
  */
 export async function getSetting(name: string): Promise<{ value: string | number; info: SettingInfo } | null> {
   if (!ctx.currentTransport?.isOpen) return null;
 
-  const info = await getSettingInfo(name);
-  if (!info) return null;
+  const found = await lookupSetting(name);
+  if (!found) return null;
+  const { info } = found;
+  if (found.value !== undefined && found.value !== null) return { value: found.value, info };
 
   try {
-    const payload = encodeSettingIndex(info.index);
-    const response = await sendMspV2RequestWithPayload(MSP2.COMMON_SETTING, payload, 2000);
-
-    let value: string | number;
-    const view = new DataView(response.buffer, response.byteOffset, response.length);
-
-    switch (info.type) {
-      case 'uint8_t':
-        value = view.getUint8(0);
-        break;
-      case 'int8_t':
-        value = view.getInt8(0);
-        break;
-      case 'uint16_t':
-        value = view.getUint16(0, true);
-        break;
-      case 'int16_t':
-        value = view.getInt16(0, true);
-        break;
-      case 'uint32_t':
-        value = view.getUint32(0, true);
-        break;
-      case 'float': {
-        const fi32 = view.getUint32(0, true);
-        const buf = new ArrayBuffer(4);
-        new Uint32Array(buf)[0] = fi32;
-        value = new Float32Array(buf)[0]!;
-        break;
-      }
-      case 'string': {
-        let str = '';
-        for (let i = 0; i < response.length && response[i] !== 0; i++) {
-          str += String.fromCharCode(response[i]!);
-        }
-        value = str;
-        break;
-      }
-      default:
-        console.error(`[MSP] Unknown type ${info.type} for ${name}`);
-        return null;
+    const response = await sendMspV2RequestWithPayload(MSP2.COMMON_SETTING, encodeSettingIndex(info.index), 2000);
+    const value = decodeSettingValue(info, response);
+    if (value === null) {
+      console.error(`[MSP] getSetting(${name}): could not decode ${info.type}`);
+      return null;
     }
-
-    // Convert numeric enum value to string if we have a lookup table
-    if (info.table && typeof value === 'number') {
-      const tableValue = info.table[value - info.min];
-      if (tableValue) {
-        return { value: tableValue, info };
-      }
-    }
-
     return { value, info };
   } catch (error) {
     console.error(`[MSP] getSetting(${name}) failed:`, error);
