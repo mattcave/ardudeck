@@ -3,6 +3,7 @@
  * Exposes safe APIs to the renderer process
  */
 
+import type { MspSettingRow, MspSettingWriteResult } from '../shared/msp-settings-types.js';
 import type { FleetParamReadResult, FleetParamWrite, FleetParamWriteResult, FleetParamProgress } from '../shared/fleet-param-types.js';
 import type { OsIntegrationInfo, OsLinksState, OsDiscoveredVehicle } from '../shared/ardudeck-os-types.js';
 import type { CameraStartPhase } from '../shared/camera-types.js';
@@ -2027,6 +2028,28 @@ const api = {
     ipcRenderer.invoke(IPC_CHANNELS.MSP_GET_SETTING_RANGES, names),
   mspSetSettings: (settings: Record<string, string | number>): Promise<boolean> =>
     ipcRenderer.invoke(IPC_CHANNELS.MSP_SET_SETTINGS, settings),
+
+  /** Every INAV setting with its metadata and raw value (INAV 7.0+). */
+  mspReadAllSettings: (): Promise<{ success: true; settings: MspSettingRow[] } | { success: false; error: string }> =>
+    ipcRenderer.invoke(IPC_CHANNELS.MSP_READ_ALL_SETTINGS),
+  onMspSettingsProgress: (callback: (progress: { received: number; total: number }) => void) => {
+    const handler = (_: unknown, progress: { received: number; total: number }) => callback(progress);
+    ipcRenderer.on(IPC_CHANNELS.MSP_SETTINGS_PROGRESS, handler);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.MSP_SETTINGS_PROGRESS, handler);
+  },
+  /** Writes to RAM with a read-back each; refused while armed. */
+  mspWriteSettings: (writes: Array<{ name: string; value: string | number }>): Promise<MspSettingWriteResult[]> =>
+    ipcRenderer.invoke(IPC_CHANNELS.MSP_WRITE_SETTINGS, writes),
+  onMspSettingsWriteProgress: (callback: (progress: { sent: number; confirmed: number; total: number }) => void) => {
+    const handler = (_: unknown, progress: { sent: number; confirmed: number; total: number }) => callback(progress);
+    ipcRenderer.on(IPC_CHANNELS.MSP_SETTINGS_WRITE_PROGRESS, handler);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.MSP_SETTINGS_WRITE_PROGRESS, handler);
+  },
+  /** EEPROM save behind an armed check. */
+  mspSaveSettings: (): Promise<{ success: boolean; error?: string }> =>
+    ipcRenderer.invoke(IPC_CHANNELS.MSP_SAVE_SETTINGS),
+  mspReadSettingValues: (names: string[]): Promise<Record<string, string | number | null>> =>
+    ipcRenderer.invoke(IPC_CHANNELS.MSP_READ_SETTING_VALUES, names),
 
   // MSP Commands
   mspSaveEeprom: (): Promise<boolean> =>

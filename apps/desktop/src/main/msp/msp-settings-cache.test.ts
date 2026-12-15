@@ -116,7 +116,7 @@ afterEach(async () => {
 describe('parseSettingInfoResponse', () => {
   it('reads the metadata and the value INAV appends', () => {
     expect(parseSettingInfoResponse(infoResponse(0))).toEqual({
-      info: { name: 'nav_fw_cruise_thr', type: 'uint16_t', mode: 0, min: 1000, max: 2000, index: 0, table: undefined },
+      info: { name: 'nav_fw_cruise_thr', type: 'uint16_t', mode: 0, min: 1000, max: 2000, index: 0, table: undefined, section: 0, profile: 0, profileCount: 0 },
       value: 1450,
     });
   });

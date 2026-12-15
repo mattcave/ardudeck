@@ -113,6 +113,8 @@ const ParameterTable: React.FC = () => {
     modifiedParameters,
     markAllAsSaved,
     commitStagedParams,
+    persistParameters,
+    rebootVehicle,
     groupCounts,
     getDescription,
     hasOfficialDescription,
@@ -291,13 +293,11 @@ const ParameterTable: React.FC = () => {
         );
       }
 
-      // PX4 persists each PARAM_SET on receipt; ArduPilot needs a flash flush.
+      // Write staged edits, then make them stick: flash on ArduPilot, EEPROM on INAV, nothing on PX4.
       const staged = await commitStagedParams();
       const result = staged.failed.length > 0
         ? { success: false as const, error: t('mavlink-config:parameterTable.failedToWriteParams', { params: staged.failed.join(', ') }) }
-        : connectionState.firmware === 'px4'
-          ? { success: true as const }
-          : await window.electronAPI?.writeParamsToFlash();
+        : await persistParameters();
       if (result?.success) {
         // Vault backup: full param snapshot after a successful flash write.
         // Auto-sync (if enabled) pushes it to the remote from the main side.
@@ -322,12 +322,12 @@ const ParameterTable: React.FC = () => {
     } finally {
       setIsWritingFlash(false);
     }
-  }, [markAllAsSaved, showToast, modifiedParameters, connectionState, isRebootRequired, commitStagedParams, t]);
+  }, [markAllAsSaved, showToast, modifiedParameters, connectionState, isRebootRequired, commitStagedParams, persistParameters, t]);
 
   const handleReboot = useCallback(async () => {
     setRebooting(true);
     try {
-      const success = await window.electronAPI?.mavlinkReboot();
+      const success = await rebootVehicle();
       if (success) {
         // ALWAYS arm the completion watch: without it nothing ever clears
         // `rebooting` when no banner param was pending.
@@ -343,7 +343,7 @@ const ParameterTable: React.FC = () => {
       setRebooting(false);
       showToast(t('mavlink-config:parameterTable.rebootFailed'), 'error');
     }
-  }, [showToast, rebootRequiredParams, t]);
+  }, [showToast, rebootRequiredParams, rebootVehicle, t]);
 
   const handleFactoryReset = useCallback(async (): Promise<boolean> => {
     const result = await window.electronAPI?.mavlinkResetParams();
@@ -409,10 +409,8 @@ const ParameterTable: React.FC = () => {
 
       // If params were applied, flash write again (PX4 already persisted them)
       if (result.applied > 0) {
-        if (connectionState.firmware !== 'px4') {
-          setCycleStatus(t('mavlink-config:parameterTable.cycleWritingNew'));
-          await window.electronAPI?.writeParamsToFlash();
-        }
+        setCycleStatus(t('mavlink-config:parameterTable.cycleWritingNew'));
+        await persistParameters();
         markAllAsSaved();
       }
 
@@ -422,7 +420,7 @@ const ParameterTable: React.FC = () => {
         setPendingRetryParams(result.stillPending);
         cycle.phase = 'rebooting';
         setCycleStatus(t('mavlink-config:parameterTable.cycleRebooting', { count: cycle.count }));
-        await window.electronAPI?.mavlinkReboot();
+        await rebootVehicle();
         return;
       }
 
@@ -459,25 +457,23 @@ const ParameterTable: React.FC = () => {
     // Close compare modal
     closeCompareModal();
 
-    // Flash write (PX4 already persisted the batch-applied params)
-    if (connectionState.firmware !== 'px4') {
-      setCycleStatus(t('mavlink-config:parameterTable.cycleWriting'));
-      try {
-        const flashResult = await window.electronAPI?.writeParamsToFlash();
-        if (!flashResult?.success) {
-          cycle.active = false;
-          cycle.phase = 'idle';
-          setCycleStatus(null);
-          showToast(flashResult?.error ?? t('mavlink-config:parameterTable.failedToWriteFlash'), 'error');
-          return;
-        }
-      } catch {
+    // Flash write (PX4 already persisted the batch-applied params; the store skips it there)
+    setCycleStatus(t('mavlink-config:parameterTable.cycleWriting'));
+    try {
+      const flashResult = await persistParameters();
+      if (!flashResult.success) {
         cycle.active = false;
         cycle.phase = 'idle';
         setCycleStatus(null);
-        showToast(t('mavlink-config:parameterTable.failedToWriteFlash'), 'error');
+        showToast(flashResult.error ?? t('mavlink-config:parameterTable.failedToWriteFlash'), 'error');
         return;
       }
+    } catch {
+      cycle.active = false;
+      cycle.phase = 'idle';
+      setCycleStatus(null);
+      showToast(t('mavlink-config:parameterTable.failedToWriteFlash'), 'error');
+      return;
     }
     markAllAsSaved();
 
@@ -485,7 +481,7 @@ const ParameterTable: React.FC = () => {
     cycle.phase = 'rebooting';
     setCycleStatus(t('common:rebootingFlightController'));
     try {
-      const success = await window.electronAPI?.mavlinkReboot();
+      const success = await rebootVehicle();
       if (!success) {
         cycle.active = false;
         cycle.phase = 'idle';
@@ -498,7 +494,7 @@ const ParameterTable: React.FC = () => {
       setCycleStatus(null);
       showToast(t('mavlink-config:parameterTable.rebootFailed'), 'error');
     }
-  }, [fileApplyResult, setPendingRetryParams, clearFileApplyResult, closeCompareModal, markAllAsSaved, showToast, connectionState.firmware, t]);
+  }, [fileApplyResult, setPendingRetryParams, clearFileApplyResult, closeCompareModal, markAllAsSaved, persistParameters, rebootVehicle, showToast, t]);
 
   // Handle "Close" on summary dialog: dismiss and show reboot banner if needed
   const handleSummaryClose = useCallback(() => {

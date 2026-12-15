@@ -7,6 +7,7 @@ import { getDeclaredParamMeta } from './declared-param-meta';
 import { validateParameterValue, vehicleTypeToMavType, REBOOT_REQUIRED_OVERRIDES, type ParameterMetadataStore, type ValidationResult, type VehicleType } from '../../shared/parameter-metadata.js';
 import { createSearchRegex } from '../../shared/search-utils.js';
 import { useConnectionStore } from './connection-store';
+import { inavSettingsToParameters, paramBackend, paramBackendKind, type ParamBackendKind } from './param-backend';
 
 export type SortColumn = 'name' | 'status';
 export type SortDirection = 'asc' | 'desc';
@@ -55,6 +56,8 @@ export type ParamDownloadState = 'idle' | 'loading' | 'complete' | 'failed';
 interface ParameterStore {
   // State
   parameters: Map<string, ParameterWithMeta>;
+  /** Which backend the loaded set came from; null until a download lands. */
+  paramBackend: ParamBackendKind | null;
   downloadState: ParamDownloadState;
   metadata: ParameterMetadataStore | null;
   /** MAV_TYPE the loaded metadata describes, so a vehicle change refetches. */
@@ -142,6 +145,9 @@ interface ParameterStore {
   setParameter: (paramId: string, value: number) => Promise<boolean>;
   setParameterImmediate: (paramId: string, value: number) => Promise<boolean>;
   commitStagedParams: () => Promise<{ written: number; failed: string[] }>;
+  /** Make written values survive a reboot: ArduPilot flash write, INAV EEPROM save; PX4 has nothing to do. */
+  persistParameters: () => Promise<{ success: boolean; unconfirmed?: boolean; error?: string }>;
+  rebootVehicle: () => Promise<boolean>;
   updateParameter: (param: ParamValuePayload) => void;
   bulkLoadParameters: (params: ParamValuePayload[]) => void;
   setProgress: (progress: ParameterProgress) => void;
@@ -190,6 +196,8 @@ interface ParameterStore {
  * Math.fround() normalizes both sides to the nearest float32 representation.
  */
 function f32Equal(a: number, b: number): boolean {
+  // Integers compare exactly: INAV uint32 settings above 2^24 would collapse as float32.
+  if (Number.isInteger(a) && Number.isInteger(b)) return a === b;
   return Math.fround(a) === Math.fround(b);
 }
 
@@ -214,6 +222,14 @@ const userModifiedParams = new Set<string>();
 // ArduPilot write-now/flash-later flow would skip the review step).
 const stagedParams = new Set<string>();
 
+// INAV settings written to RAM since the last EEPROM save: the save re-applies the config,
+// which can correct values, so these are read back after it.
+const inavWrittenSinceSave = new Set<string>();
+
+function withBackendKind(): ParamBackendKind {
+  return useParameterStore.getState().paramBackend ?? paramBackendKind();
+}
+
 /** Backoff for automatic parameter fetches: doubles per failure to 30 s, and
  * resets the moment a request is accepted. A manual retry passes force. */
 let paramFetchFailures = 0;
@@ -233,6 +249,7 @@ function markRebootPending(paramId: string): void {
 
 export const useParameterStore = create<ParameterStore>((set, get) => ({
   parameters: new Map(),
+  paramBackend: null,
   paramCount: 0,
   downloadState: 'idle',
   metadata: null,
@@ -406,6 +423,8 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
   },
 
   isRebootRequired: (paramId: string) => {
+    // INAV applies most settings only after a reboot and does not say which.
+    if (get().paramBackend === 'inav') return get().parameters.has(paramId);
     const { metadata } = get();
     // Metadata flag OR our curated list of params ArduPilot forgot to tag.
     return metadata?.[paramId]?.rebootRequired === true || REBOOT_REQUIRED_OVERRIDES.has(paramId);
@@ -462,18 +481,60 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
     const now = Date.now();
     if (!options?.force && now < paramFetchCooldownUntil) return;
 
-    set({ isLoading: true, downloadState: 'loading', error: null, progress: null });
+    const failed = (error: string | undefined) => {
+      paramFetchFailures += 1;
+      paramFetchCooldownUntil = now + Math.min(30_000, 1_000 * 2 ** (paramFetchFailures - 1));
+      set({ isLoading: false, downloadState: 'failed', error: error ?? t('stores:parameterStore.requestFailed') });
+    };
+
+    if (paramBackendKind() === 'inav') {
+      set({ isLoading: true, downloadState: 'loading', error: null, progress: null });
+      const unsubscribe = window.electronAPI?.onMspSettingsProgress(({ received, total }) => {
+        set({ progress: { received, total, percentage: total > 0 ? Math.round((received / total) * 100) : 0 } });
+      });
+      let result: Awaited<ReturnType<NonNullable<typeof window.electronAPI>['mspReadAllSettings']>> | undefined;
+      try {
+        result = await window.electronAPI?.mspReadAllSettings();
+      } catch (e) {
+        result = { success: false, error: e instanceof Error ? e.message : String(e) };
+      } finally {
+        unsubscribe?.();
+      }
+      if (!result?.success) {
+        failed(result?.error);
+        return;
+      }
+      paramFetchFailures = 0;
+      paramFetchCooldownUntil = 0;
+      userModifiedParams.clear();
+      stagedParams.clear();
+      inavWrittenSinceSave.clear();
+      const { parameters, metadata } = inavSettingsToParameters(result.settings);
+      set({
+        parameters,
+        paramCount: parameters.size,
+        paramBackend: 'inav',
+        metadata,
+        metadataMavType: null,
+        downloadState: 'complete',
+        isLoading: false,
+        progress: null,
+        error: null,
+        lastRefresh: Date.now(),
+        offlineMode: false,
+        offlineFilePath: null,
+        offlineVehicleType: null,
+        offlineHasUnsavedChanges: false,
+      });
+      return;
+    }
+
+    set({ isLoading: true, downloadState: 'loading', error: null, progress: null, paramBackend: 'mavlink' });
 
     const result = await window.electronAPI?.requestAllParameters();
 
     if (!result?.success) {
-      paramFetchFailures += 1;
-      paramFetchCooldownUntil = now + Math.min(30_000, 1_000 * 2 ** (paramFetchFailures - 1));
-      set({
-        isLoading: false,
-        downloadState: 'failed',
-        error: result?.error ?? t('stores:parameterStore.requestFailed')
-      });
+      failed(result?.error);
     } else {
       paramFetchFailures = 0;
       paramFetchCooldownUntil = 0;
@@ -573,6 +634,28 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
       return true;
     }
 
+    if (withBackendKind() === 'inav') {
+      // The value read back is what the board holds, so the store takes it as is.
+      const outcome = await paramBackend('inav').writeBatch([{ paramId, value, type: paramType }]);
+      const confirmed = outcome.values[paramId];
+      if (confirmed === undefined) {
+        set({ error: outcome.errors[paramId] ?? t('stores:parameterStore.setFailed') });
+        return false;
+      }
+      inavWrittenSinceSave.add(paramId);
+      markRebootPending(paramId);
+      stagedParams.delete(paramId);
+      set(state => {
+        const params = new Map(state.parameters);
+        const existing = params.get(paramId);
+        if (existing) {
+          params.set(paramId, { ...existing, value: confirmed, isModified: !f32Equal(existing.originalValue ?? existing.value, confirmed) });
+        }
+        return { parameters: params };
+      });
+      return true;
+    }
+
     const result = await window.electronAPI?.setParameter(paramId, value, paramType);
 
     if (!result?.success) {
@@ -616,6 +699,27 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
     const modified = get().modifiedParameters();
     const failed: string[] = [];
     let written = 0;
+    if (withBackendKind() === 'inav') {
+      if (modified.length === 0) return { written, failed };
+      const outcome = await paramBackend('inav').writeBatch(modified.map(p => ({ paramId: p.id, value: p.value, type: p.type })));
+      for (const p of modified) {
+        if (outcome.values[p.id] === undefined) continue;
+        inavWrittenSinceSave.add(p.id);
+        markRebootPending(p.id);
+        stagedParams.delete(p.id);
+      }
+      // Rows keep their modified flag until the caller marks all as saved.
+      set(state => {
+        const params = new Map(state.parameters);
+        for (const [id, value] of Object.entries(outcome.values)) {
+          const existing = params.get(id);
+          if (existing) params.set(id, { ...existing, value });
+        }
+        return { parameters: params };
+      });
+      if (outcome.failed.length > 0) set({ error: outcome.failed.map(id => outcome.errors[id] ?? id).join('; ') });
+      return { written: outcome.confirmed, failed: outcome.failed };
+    }
     for (const p of modified) {
       const result = await window.electronAPI?.setParameter(p.id, p.value, p.type ?? 9);
       if (result?.success) {
@@ -630,6 +734,35 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
       }
     }
     return { written, failed };
+  },
+
+  persistParameters: async () => {
+    const kind = withBackendKind();
+    const result = await paramBackend(kind).persist();
+    if (!result.success || kind !== 'inav' || inavWrittenSinceSave.size === 0) return result;
+    // The save re-applies the whole config, and INAV can correct a value while doing so.
+    const names = [...inavWrittenSinceSave];
+    inavWrittenSinceSave.clear();
+    const values = (await window.electronAPI?.mspReadSettingValues(names)) ?? {};
+    set(state => {
+      const params = new Map(state.parameters);
+      for (const [id, v] of Object.entries(values)) {
+        const existing = params.get(id);
+        if (!existing || typeof v !== 'number' || stagedParams.has(id)) continue;
+        const value = cleanFloat32(v, existing.type);
+        params.set(id, { ...existing, value, originalValue: value, isModified: false });
+      }
+      return { parameters: params };
+    });
+    return result;
+  },
+
+  rebootVehicle: async () => {
+    const kind = withBackendKind();
+    const ok = await paramBackend(kind).reboot();
+    // INAV has no PARAM_VALUE stream to refresh the set after a reboot: download again when next needed.
+    if (ok && kind === 'inav') set({ downloadState: 'idle' });
+    return ok;
   },
 
   updateParameter: (param) => {
@@ -1075,36 +1208,15 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
       userModifiedParams.add(diff.paramId);
     }
 
-    // Subscribe to streaming progress from main so the modal's progress bar
-    // advances as PARAM_VALUE echoes arrive, instead of jumping 0→100% at the
-    // end of the batch. Display "confirmed" rather than "sent": user wants to
-    // know how many the FC has acknowledged, not how many we've put on the wire.
-    //
-    // Method-level guard: in dev mode the preload script is NOT hot-reloaded
-    // when only the renderer changes. If the renderer has the new subscribe
-    // call but the running preload bundle pre-dates this method, calling it
-    // would throw `is not a function` and leave isApplyingFileParams stuck
-    // true → modal hangs forever. The if-guard plus a try/finally below
-    // make this path resilient to a stale preload.
-    let unsubscribeProgress: (() => void) | undefined;
-    if (typeof window.electronAPI?.onParamSetBatchProgress === 'function') {
-      unsubscribeProgress = window.electronAPI.onParamSetBatchProgress(({ confirmed, total }) => {
-        // Ignore stale events from a previous batch (e.g. canceled then restarted)
-        if (total !== selected.length) return;
-        set({ applyProgress: { applied: confirmed, total } });
-      });
-    }
-
-    // Use batch endpoint - sends all PARAM_SET messages rapidly instead of one-by-one
+    // Progress counts writes the vehicle confirmed, not ones merely sent.
+    const kind = withBackendKind();
+    const backend = paramBackend(kind);
     const batchParams = selected.map(d => ({ paramId: d.paramId, value: d.fileValue, type: d.type }));
-    let result: Awaited<ReturnType<NonNullable<typeof window.electronAPI>['setParameterBatch']>> | undefined;
-    try {
-      result = await window.electronAPI?.setParameterBatch(batchParams);
-    } finally {
-      unsubscribeProgress?.();
-    }
+    const result = await backend.writeBatch(batchParams, ({ confirmed, total }) => {
+      set({ applyProgress: { applied: confirmed, total } });
+    }).catch(() => undefined);
 
-    const failedSet = new Set(result?.failed ?? []);
+    const failedSet = new Set(result?.failed ?? selected.map(d => d.paramId));
     const applied = result?.confirmed ?? 0;
     const failed = selected.length - applied;
     const appliedParamIds = selected
@@ -1119,7 +1231,7 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
         if (failedSet.has(diff.paramId)) continue;
         const existing = params.get(diff.paramId);
         if (existing) {
-          const value = cleanFloat32(diff.fileValue, existing.type);
+          const value = cleanFloat32(result?.values[diff.paramId] ?? diff.fileValue, existing.type);
           params.set(diff.paramId, {
             ...existing,
             value,
@@ -1133,8 +1245,28 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
       };
     });
 
-    // Collect params that require reboot
-    const rebootRequired = appliedParamIds.filter(id => metadata?.[id]?.rebootRequired === true);
+    // INAV writes go to RAM only: every apply ends with an EEPROM save, and the board
+    // applies most settings only after a reboot.
+    let rebootRequired = appliedParamIds.filter(id => metadata?.[id]?.rebootRequired === true);
+    if (kind === 'inav' && appliedParamIds.length > 0) {
+      for (const id of appliedParamIds) inavWrittenSinceSave.add(id);
+      const saved = await get().persistParameters();
+      if (!saved.success) {
+        set({ error: saved.error ?? t('stores:parameterStore.setFailed') });
+      } else {
+        // Saved: the applied values are the board's baseline now. Other staged edits are untouched.
+        set(state => {
+          const params = new Map(state.parameters);
+          for (const id of appliedParamIds) {
+            const p = params.get(id);
+            if (p) params.set(id, { ...p, originalValue: p.value, isModified: false });
+          }
+          return { parameters: params };
+        });
+      }
+      rebootRequired = appliedParamIds;
+      for (const id of appliedParamIds) markRebootPending(id);
+    }
 
     const changes = selected
       .filter(d => !failedSet.has(d.paramId))
@@ -1186,9 +1318,10 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
     }
 
     let batchFailed = 0;
+    const kind = withBackendKind();
     if (toSend.length > 0) {
-      const result = await window.electronAPI?.setParameterBatch(toSend);
-      const failedSet = new Set(result?.failed ?? []);
+      const result = await paramBackend(kind).writeBatch(toSend).catch(() => undefined);
+      const failedSet = new Set(result?.failed ?? toSend.map(p => p.paramId));
       batchFailed = failedSet.size;
 
       // Track confirmed params
@@ -1217,7 +1350,10 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
     }
 
     const applied = appliedParamIds.length;
-    const rebootRequired = appliedParamIds.filter(id => metadata?.[id]?.rebootRequired === true);
+    if (kind === 'inav') for (const p of toSend) if (appliedParamIds.includes(p.paramId)) inavWrittenSinceSave.add(p.paramId);
+    const rebootRequired = kind === 'inav'
+      ? appliedParamIds
+      : appliedParamIds.filter(id => metadata?.[id]?.rebootRequired === true);
     return { applied, failed: batchFailed, rebootRequired, stillPending };
   },
 
@@ -1229,9 +1365,10 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
     set({ pendingRetryParams: [] });
   },
 
-  reset: () => { userModifiedParams.clear(); stagedParams.clear(); set({
+  reset: () => { userModifiedParams.clear(); stagedParams.clear(); inavWrittenSinceSave.clear(); set({
     rebootPending: [],
     parameters: new Map(),
+    paramBackend: null,
     paramCount: 0,
     downloadState: 'idle',
     metadata: null,

@@ -1,6 +1,9 @@
 import { useParameterStore } from '../stores/parameter-store';
 import { useTelemetryStore } from '../stores/telemetry-store';
 
+/** How long a proposal or AI tool waits for a full parameter download: INAV over a 19200 baud radio needs most of it. */
+export const PARAM_LOAD_TIMEOUT_MS = 90_000;
+
 export interface ParamChangeProposal {
   name: string;
   value: number;
@@ -37,7 +40,8 @@ export async function proposeParameterChanges(
   const hasAll = () => pStore.getState().hasFullParameterSet();
   if (!hasAll()) {
     await pStore.getState().fetchParameters();
-    const deadline = Date.now() + 45_000;
+    // An INAV board over a slow radio link takes far longer than a MAVLink one over USB.
+    const deadline = Date.now() + PARAM_LOAD_TIMEOUT_MS;
     while (Date.now() < deadline && !hasAll()) await new Promise((r) => setTimeout(r, 100));
   }
   if (!hasAll()) {

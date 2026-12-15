@@ -37,6 +37,7 @@ import { getNavConfig, setNavConfig, getGpsConfig, setGpsConfig } from './msp-na
 import { getFailsafeConfig, setFailsafeConfig, getGpsRescueConfig, setGpsRescueConfig, getGpsRescuePids, setGpsRescuePids, getFilterConfig, setFilterConfig, getVtxConfig, setVtxConfig, getOsdConfig, setOsdConfig, type OsdElementWrite, uploadOsdFont, type OsdFontChar, getRxConfig, setRxConfig } from './msp-peripheral-config.js';
 import { getSerialConfig, setSerialConfig, getRxMap, setRxMap, getRcDeadband, setRcDeadband } from './msp-serial-config.js';
 import { getSetting, setSetting, getSettings, setSettings, getSettingRanges } from './msp-settings.js';
+import { readAllSettings, writeSettings, saveSettings, readSettingValues } from './msp-settings-table.js';
 import { saveEeprom, calibrateAcc, calibrateMag, reboot, resetMspCliFlags } from './msp-commands.js';
 import { cleanupMspConnection } from './msp-cleanup.js';
 
@@ -160,6 +161,10 @@ export function registerMspHandlers(window: BrowserWindow): void {
   ipcMain.handle(IPC_CHANNELS.MSP_GET_SETTINGS, async (_event, names: string[]) => getSettings(names));
   ipcMain.handle(IPC_CHANNELS.MSP_SET_SETTINGS, async (_event, settings: Record<string, string | number>) => setSettings(settings));
   ipcMain.handle(IPC_CHANNELS.MSP_GET_SETTING_RANGES, async (_event, names: string[]) => getSettingRanges(names));
+  ipcMain.handle(IPC_CHANNELS.MSP_READ_ALL_SETTINGS, async () => readAllSettings());
+  ipcMain.handle(IPC_CHANNELS.MSP_WRITE_SETTINGS, async (_event, writes: Array<{ name: string; value: string | number }>) => writeSettings(writes));
+  ipcMain.handle(IPC_CHANNELS.MSP_SAVE_SETTINGS, async () => saveSettings());
+  ipcMain.handle(IPC_CHANNELS.MSP_READ_SETTING_VALUES, async (_event, names: string[]) => readSettingValues(names));
   ipcMain.handle(IPC_CHANNELS.MSP_LAST_WRITE_ERROR, async () => {
     const reason = ctx.lastWriteError;
     ctx.lastWriteError = null;
@@ -296,6 +301,10 @@ export function unregisterMspHandlers(): void {
   ipcMain.removeHandler(IPC_CHANNELS.MSP_SET_SETTINGS);
   ipcMain.removeHandler(IPC_CHANNELS.MSP_LAST_WRITE_ERROR);
   ipcMain.removeHandler(IPC_CHANNELS.MSP_GET_SETTING_RANGES);
+  ipcMain.removeHandler(IPC_CHANNELS.MSP_READ_ALL_SETTINGS);
+  ipcMain.removeHandler(IPC_CHANNELS.MSP_WRITE_SETTINGS);
+  ipcMain.removeHandler(IPC_CHANNELS.MSP_SAVE_SETTINGS);
+  ipcMain.removeHandler(IPC_CHANNELS.MSP_READ_SETTING_VALUES);
 
   // Command handlers
   ipcMain.removeHandler(IPC_CHANNELS.MSP_SAVE_EEPROM);

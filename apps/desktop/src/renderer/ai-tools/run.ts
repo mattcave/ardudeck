@@ -7,13 +7,13 @@ import { useMessagesStore } from '../stores/messages-store';
 import { useNavigationStore, type ViewId } from '../stores/navigation-store';
 import { useLogStore } from '../stores/log-store';
 import { CLAUDE_LOG_TOOLS, executeLogTool, listMessageTypes } from '../components/logs/log-ai-tools';
-import { proposeParameterChanges } from '../lib/param-proposal';
+import { proposeParameterChanges, PARAM_LOAD_TIMEOUT_MS } from '../lib/param-proposal';
 import { createSetupApi } from '../modules/module-setup-api';
 import * as planning from '../testing/agent-planning';
 
 type Rec = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any -- validated against the zod definition before use
 
-async function ensureParameters(timeoutMs = 45_000): Promise<void> {
+async function ensureParameters(timeoutMs = PARAM_LOAD_TIMEOUT_MS): Promise<void> {
   const store = useParameterStore.getState();
   if (store.hasFullParameterSet()) return;
   if (!useConnectionStore.getState().connectionState?.isConnected) {
@@ -71,7 +71,8 @@ const RUN: Record<string, (input: Rec) => unknown | Promise<unknown>> = {
     await ensureParameters();
     const pre = String(prefix ?? '').toUpperCase();
     const needle = String(search ?? '').toUpperCase();
-    const items = parameterList().filter((p) => p.id.startsWith(pre) && p.id.includes(needle));
+    // case-insensitive: ArduPilot names are upper case, INAV settings lower case
+    const items = parameterList().filter((p) => { const id = p.id.toUpperCase(); return id.startsWith(pre) && id.includes(needle); });
     const max = Number(limit) > 0 ? Number(limit) : 50;
     return { total: items.length, items: items.slice(0, max), truncated: items.length > max };
   },

@@ -737,6 +737,13 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusedVehicleKey]);
 
+  // An MSP board (INAV) never pushes its settings: a new connection drops the previous board's
+  // set, and the store downloads again when something asks for it.
+  const mspConnected = connectionState.isConnected && connectionState.protocol === 'msp';
+  useEffect(() => {
+    if (mspConnected) useParameterStore.getState().reset();
+  }, [mspConnected]);
+
   // Signing-aware retry: when signing state changes mid-connection (e.g. key auto-matched
   // or mismatch resolved), re-fetch params if they haven't loaded yet.
   const signingEnabled = useSigningStore((s) => s.enabled);

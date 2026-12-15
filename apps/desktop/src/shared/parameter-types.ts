@@ -50,11 +50,21 @@ export interface Parameter {
 /**
  * Parameter with modification tracking
  */
+/** An INAV setting that belongs to a profile: only the active profile's value is loaded. */
+export interface ProfileScope {
+  kind: 'control' | 'battery' | 'mixer';
+  /** Active profile, counted from 0. */
+  profile: number;
+  count: number;
+}
+
 export interface ParameterWithMeta extends Parameter {
   originalValue?: number;  // Original value from vehicle
   defaultValue?: number;   // Firmware default value (from param.pck)
   isModified?: boolean;    // Has been changed locally
   isReadOnly?: boolean;    // Dynamic/sensor param that shouldn't be edited
+  /** INAV only: the profile this value belongs to. Absent for global settings. */
+  profileScope?: ProfileScope;
 }
 
 /**

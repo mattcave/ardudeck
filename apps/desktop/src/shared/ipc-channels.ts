@@ -595,6 +595,13 @@ export const IPC_CHANNELS = {
   MSP_SET_SETTINGS: 'msp:set-settings',
   MSP_LAST_WRITE_ERROR: 'msp:last-write-error',
   MSP_GET_SETTING_RANGES: 'msp:get-setting-ranges',
+  // Full INAV settings table for the parameter store
+  MSP_READ_ALL_SETTINGS: 'msp:read-all-settings',
+  MSP_SETTINGS_PROGRESS: 'msp:settings-progress',
+  MSP_WRITE_SETTINGS: 'msp:write-settings',
+  MSP_SETTINGS_WRITE_PROGRESS: 'msp:settings-write-progress',
+  MSP_SAVE_SETTINGS: 'msp:save-settings',
+  MSP_READ_SETTING_VALUES: 'msp:read-setting-values',
 
   // MSP Commands
   MSP_SAVE_EEPROM: 'msp:save-eeprom',

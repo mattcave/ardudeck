@@ -27,6 +27,11 @@ export interface SettingInfo {
   max: number;
   index: number;
   table?: string[]; // Lookup table for enum settings
+  /** INAV setting section: 0 global, 8 profile, 16 control, 24 battery, 32 mixer, 40 ez_tune. */
+  section?: number;
+  /** Active profile of this setting's section, and how many there are (both 0 for global settings). */
+  profile?: number;
+  profileCount?: number;
 }
 
 /**
@@ -76,6 +81,16 @@ const MODE_LOOKUP = 1 << 6; // 64
  * name (e.g. "ON"), which is what callers have always received.
  */
 export function decodeSettingValue(info: SettingInfo, bytes: Uint8Array): string | number | null {
+  const value = decodeRawSettingValue(info, bytes);
+  if (info.table && typeof value === 'number') {
+    const tableValue = info.table[value - info.min];
+    if (tableValue) return tableValue;
+  }
+  return value;
+}
+
+/** A setting's value as stored: enums stay numbers (their table position plus min). */
+export function decodeRawSettingValue(info: SettingInfo, bytes: Uint8Array): string | number | null {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
   const size = info.type === 'uint8_t' || info.type === 'int8_t' ? 1
     : info.type === 'uint16_t' || info.type === 'int16_t' ? 2
@@ -99,11 +114,6 @@ export function decodeSettingValue(info: SettingInfo, bytes: Uint8Array): string
     default:
       return null;
   }
-
-  if (info.table && typeof value === 'number') {
-    const tableValue = info.table[value - info.min];
-    if (tableValue) return tableValue;
-  }
   return value;
 }
 
@@ -125,7 +135,7 @@ export function parseSettingInfoResponse(response: Uint8Array): { info: SettingI
     console.warn(`[MSP] Unknown setting type ${response[offset - 1]} for ${name}`);
     return null;
   }
-  offset++; // section
+  const section = response[offset++]!;
   const mode = response[offset++]!;
   const min = view.getInt32(offset, true);
   offset += 4;
@@ -133,7 +143,8 @@ export function parseSettingInfoResponse(response: Uint8Array): { info: SettingI
   offset += 4;
   const index = view.getUint16(offset, true);
   offset += 2;
-  offset += 2; // active profile and profile count
+  const profile = response[offset++]!;
+  const profileCount = response[offset++]!;
 
   let table: string[] | undefined;
   if (mode === MODE_LOOKUP) {
@@ -146,7 +157,7 @@ export function parseSettingInfoResponse(response: Uint8Array): { info: SettingI
     }
   }
 
-  const info: SettingInfo = { name, type, mode, min, max, index, table };
+  const info: SettingInfo = { name, type, mode, min, max, index, table, section, profile, profileCount };
   // Every INAV with MSP2 settings appends the value; tolerate a response without one.
   const value = offset < response.length ? decodeSettingValue(info, response.subarray(offset)) : null;
   return { info, value };
@@ -205,8 +216,7 @@ export async function getSetting(name: string): Promise<{ value: string | number
   if (found.value !== undefined && found.value !== null) return { value: found.value, info };
 
   try {
-    const response = await sendMspV2RequestWithPayload(MSP2.COMMON_SETTING, encodeSettingIndex(info.index), 2000);
-    const value = decodeSettingValue(info, response);
+    const value = await readSettingByIndex(info, false);
     if (value === null) {
       console.error(`[MSP] getSetting(${name}): could not decode ${info.type}`);
       return null;
@@ -215,6 +225,39 @@ export async function getSetting(name: string): Promise<{ value: string | number
   } catch (error) {
     console.error(`[MSP] getSetting(${name}) failed:`, error);
     return null;
+  }
+}
+
+/** Read one setting's value by index. Raw keeps enums as numbers. Throws when the FC does not answer. */
+export async function readSettingByIndex(info: SettingInfo, raw: boolean): Promise<string | number | null> {
+  const response = await sendMspV2RequestWithPayload(MSP2.COMMON_SETTING, encodeSettingIndex(info.index), 2000);
+  return raw ? decodeRawSettingValue(info, response) : decodeSettingValue(info, response);
+}
+
+/** The bytes MSP2_COMMON_SET_SETTING expects for a value of this setting's type; null for an unknown type. */
+export function encodeSettingValue(info: SettingInfo, value: string | number): Uint8Array | null {
+  switch (info.type) {
+    case 'uint8_t':
+    case 'int8_t':
+      return Uint8Array.of(Number(value) & 0xFF);
+    case 'uint16_t':
+    case 'int16_t': {
+      const v = Number(value);
+      return Uint8Array.of(v & 0xFF, (v >> 8) & 0xFF);
+    }
+    case 'uint32_t': {
+      const v = Number(value);
+      return Uint8Array.of(v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >>> 24) & 0xFF);
+    }
+    case 'float': {
+      const buf = new ArrayBuffer(4);
+      new DataView(buf).setFloat32(0, Number(value), true);
+      return new Uint8Array(buf);
+    }
+    case 'string':
+      return Uint8Array.from(String(value), (c) => c.charCodeAt(0) & 0xFF);
+    default:
+      return null;
   }
 }
 
@@ -260,46 +303,10 @@ export async function setSetting(name: string, value: string | number): Promise<
 
     // Build payload: index (3 bytes) + value
     const indexPart = encodeSettingIndex(info.index);
-    let valuePart: Uint8Array;
-
-    switch (info.type) {
-      case 'uint8_t':
-      case 'int8_t':
-        valuePart = new Uint8Array(1);
-        valuePart[0] = Number(numericValue) & 0xFF;
-        break;
-      case 'uint16_t':
-      case 'int16_t':
-        valuePart = new Uint8Array(2);
-        valuePart[0] = Number(numericValue) & 0xFF;
-        valuePart[1] = (Number(numericValue) >> 8) & 0xFF;
-        break;
-      case 'uint32_t': {
-        valuePart = new Uint8Array(4);
-        const uval = Number(numericValue);
-        valuePart[0] = uval & 0xFF;
-        valuePart[1] = (uval >> 8) & 0xFF;
-        valuePart[2] = (uval >> 16) & 0xFF;
-        valuePart[3] = (uval >> 24) & 0xFF;
-        break;
-      }
-      case 'float': {
-        const buf = new ArrayBuffer(4);
-        new Float32Array(buf)[0] = Number(numericValue);
-        valuePart = new Uint8Array(buf);
-        break;
-      }
-      case 'string': {
-        const strVal = String(value);
-        valuePart = new Uint8Array(strVal.length);
-        for (let i = 0; i < strVal.length; i++) {
-          valuePart[i] = strVal.charCodeAt(i);
-        }
-        break;
-      }
-      default:
-        console.error(`[MSP] Unknown type ${info.type} for ${name}`);
-        return false;
+    const valuePart = encodeSettingValue(info, info.type === 'string' ? value : numericValue);
+    if (!valuePart) {
+      console.error(`[MSP] Unknown type ${info.type} for ${name}`);
+      return false;
     }
 
     // Combine index and value
