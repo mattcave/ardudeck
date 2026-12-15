@@ -16,6 +16,8 @@ export interface ParamProposalOutcome {
   failed?: number;
   failedParams?: string[];
   rebootRequired?: string[];
+  /** The apply ended with a save to permanent storage, so nothing is left to save (INAV). */
+  saved?: boolean;
   rejected: Array<{ name: string; reason: string }>;
   reason?: string;
 }
@@ -100,6 +102,7 @@ export async function proposeParameterChanges(
           failed: outcome.failed,
           failedParams: outcome.failedParams ?? [],
           rebootRequired: outcome.rebootRequired,
+          ...(outcome.saved ? { saved: true } : {}),
           rejected,
           ...(outcome.failed > 0
             ? { reason: `${outcome.failed} of ${outcome.applied + outcome.failed} parameters failed to write` } // i18n-exempt

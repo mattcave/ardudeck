@@ -366,7 +366,15 @@ function SummaryView({ result, onClose, onGoToParameters }: SummaryViewProps) {
         {/* Applied means sent and acknowledged, not yet committed to the FC's
             permanent storage. Without saying so the values look final here and
             then quietly revert on the next power cycle. */}
-        {result.applied > 0 && (
+        {result.applied > 0 && result.saved && (
+          <div className="flex items-center gap-3">
+            <CheckCircle className="w-5 h-5 text-emerald-400 shrink-0" />
+            <span className="text-sm text-emerald-300">
+              {t('parameters:parameterCompareModal.savedToBoard')}
+            </span>
+          </div>
+        )}
+        {result.applied > 0 && !result.saved && (
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
             <div>
@@ -404,7 +412,9 @@ function SummaryView({ result, onClose, onGoToParameters }: SummaryViewProps) {
                 onClick={onGoToParameters}
                 className="mt-2 text-xs text-amber-300 underline hover:text-amber-200"
               >
-                {t('parameters:parameterCompareModal.goToParametersFlash')}
+                {t(result.saved
+                  ? 'parameters:parameterCompareModal.goToParametersReboot'
+                  : 'parameters:parameterCompareModal.goToParametersFlash')}
               </button>
             </div>
           </div>

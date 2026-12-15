@@ -92,6 +92,8 @@ interface ParameterStore {
     failed: number;
     rebootRequired: string[];
     skippedParams: Array<{ id: string; value: number }>;
+    /** The apply already ended with a save to permanent storage (INAV). */
+    saved?: boolean;
   } | null;
 
   // Outcome of the last apply, kept after the modal closes. fileApplyResult is
@@ -105,6 +107,7 @@ interface ParameterStore {
     skippedParams: Array<{ id: string; value: number }>;
     /** Confirmed writes with their previous value; drives the wiring-check prompt. */
     changes?: Array<{ name: string; current: number; next: number }>;
+    saved?: boolean;
   } | null;
 
   // Pending retry params for after reboot
@@ -1248,9 +1251,11 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
     // INAV writes go to RAM only: every apply ends with an EEPROM save, and the board
     // applies most settings only after a reboot.
     let rebootRequired = appliedParamIds.filter(id => metadata?.[id]?.rebootRequired === true);
+    let savedToBoard = false;
     if (kind === 'inav' && appliedParamIds.length > 0) {
       for (const id of appliedParamIds) inavWrittenSinceSave.add(id);
       const saved = await get().persistParameters();
+      savedToBoard = saved.success;
       if (!saved.success) {
         set({ error: saved.error ?? t('stores:parameterStore.setFailed') });
       } else {
@@ -1271,14 +1276,14 @@ export const useParameterStore = create<ParameterStore>((set, get) => ({
     const changes = selected
       .filter(d => !failedSet.has(d.paramId))
       .map(d => ({ name: d.paramId, current: d.currentValue, next: d.fileValue }));
-    const outcome = { applied, failed, failedParams, rebootRequired, skippedParams: fileSkippedParams, changes };
+    const outcome = { applied, failed, failedParams, rebootRequired, skippedParams: fileSkippedParams, changes, saved: savedToBoard };
 
     if (rebootRequired.length > 0 || fileSkippedParams.length > 0) {
       // Show summary dialog instead of closing
       set({
         isApplyingFileParams: false,
         applyProgress: null,
-        fileApplyResult: { applied, failed, rebootRequired, skippedParams: fileSkippedParams },
+        fileApplyResult: { applied, failed, rebootRequired, skippedParams: fileSkippedParams, saved: savedToBoard },
         lastFileApplyOutcome: outcome,
       });
     } else {

@@ -139,7 +139,7 @@ describe('INAV settings in the parameter store', () => {
     const s = useParameterStore.getState();
     expect(s.parameters.get('osd_video_system')).toMatchObject({ value: 2, isModified: false });
     expect(s.parameters.get('fw_p_pitch')).toMatchObject({ value: 9, isModified: true });
-    expect(s.lastFileApplyOutcome).toMatchObject({ applied: 2, failedParams: [] });
+    expect(s.lastFileApplyOutcome).toMatchObject({ applied: 2, failedParams: [], saved: true });
   });
 
   it('a reboot marks the set for a fresh download', async () => {
