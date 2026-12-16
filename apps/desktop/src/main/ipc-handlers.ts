@@ -834,6 +834,7 @@ function getSecureLinkPosture(): SecureLinkPosture {
  * Applies signing when enabled, handles v1/v2 selection.
  */
 let signingLoggedOnce = false;
+let mavlinkOnMspLogged = false;
 
 async function sendMavlinkPacket(
   msgid: number,
@@ -842,6 +843,15 @@ async function sendMavlinkPacket(
   options: { sysid?: number; compid?: number; sequence?: number; link?: object | null } = {}
 ): Promise<Uint8Array> {
   const { link, ...rest } = options;
+  // An MSP flight controller reads MAVLink bytes as garbage, and INAV 7.1 has dropped off USB
+  // until power-cycled seconds after a few such frames. Sends to other links pass `link` and are unaffected.
+  if ((link ?? currentTransport) === currentTransport && connectionState.protocol === 'msp') {
+    if (!mavlinkOnMspLogged) {
+      mavlinkOnMspLogged = true;
+      console.warn(`[MAVLink] refused msgid ${msgid} on an MSP link`, new Error().stack?.split('\n').slice(2, 6).join(' | '));
+    }
+    throw new Error('MAVLink send refused: the vehicle link is MSP'); // i18n-exempt
+  }
   const opts = { sysid: gcsSysid, compid: 190, sequence: nextTxSeq(link ?? currentTransport), ...rest };
 
   if (signingEnabled && signingKey && detectedMavlinkVersion === 2) {
